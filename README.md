@@ -1,7 +1,8 @@
 # Windows 10 / 11 Enterprise Debloat Script
 
 **Current version:** 5.6.5
-**Based on:** the De-Bloat script by [Andrew Taylor](https://andrewstaylor.com)
+**Based on:** the De-Bloat script by [Andrew Taylor](https://andrewstaylor.com) ([andrew-s-taylor/public](https://github.com/andrew-s-taylor/public/tree/main/De-Bloat)), licensed GPL-3.0
+**Licence:** GPL-3.0, the same as the original. See [LICENSE](LICENSE).
 
 ## Overview
 
@@ -29,9 +30,27 @@ It also:
 
 | File | Purpose |
 | --- | --- |
-| `DebloatWindows.ps1` | Main debloat script (code-signed) |
+| `DebloatWindows.ps1` | Main debloat script |
 | `DebloatWindows.zip` | Packaged copy of `DebloatWindows.ps1`, downloaded by the Intune wrapper |
-| `debloat-intune-script.ps1` | Intune / RMM wrapper that downloads the zip, extracts it and runs the script with parameters |
+| `debloat-intune-script.ps1` | Intune / RMM wrapper that downloads the zip, checks its SHA-256, extracts it and runs the script with parameters |
+| `assets/start2.bin` | Clean Windows 11 Start menu layout, copied to the Default profile |
+| `assets/HPConnOpt.iss` | Silent-uninstall answer file for HP Connection Optimizer |
+| `LICENSE` | GPL-3.0 licence of the original script |
+
+The two McAfee removal tools (`mcafeeclean.zip` and `mccleanup.zip`) are too large to keep in git. They are attached to the [`mcafee-tools` release](https://github.com/TiQHUB/Debloat-Windows/releases/tag/mcafee-tools). Both contain `Mccleanup.exe` signed by McAfee, LLC; the McAfee tools stay under McAfee's own terms, not GPL-3.0.
+
+### Downloads and hash checks
+
+The script downloads only from this repository and from Microsoft's Office CDN; it no longer depends on Andrew Taylor's repository at run time. Each file from this repository is checked against a SHA-256 hash in the `$Downloads` table near the top of `DebloatWindows.ps1`. A file whose hash doesn't match is deleted and that step is skipped. The McAfee and Office tools must also carry a valid McAfee or Microsoft signature before they run.
+
+| File | Hosted at | SHA-256 |
+| --- | --- | --- |
+| `start2.bin` | `assets/` | `CE8BA6CB7B7653B0C5D9BF781B0F5CD9AD21AA036ED0C2B27D15D7B10D8DE575` |
+| `HPConnOpt.iss` | `assets/` | `4175E11AF7A7C80F85F97F0A197071D8B9ABC45D1419F3EA584E0CA11A2E07EE` |
+| `mcafeeclean.zip` | `mcafee-tools` release | `CBFCD1CE6C2CCF6B297CB7C46B916EEAA9165CAB701E4C2F26A381173596256F` |
+| `mccleanup.zip` | `mcafee-tools` release | `231264F76973F7F9A27AD7A3BD9FEDE8451584968511F320E7FF3B5378E231B4` |
+
+To update one of these files, replace it in `assets/` or in the release, update its hash in `$Downloads`, then rebuild `DebloatWindows.zip` and update the wrapper's hash (see the note under Deploying with Intune).
 
 ## Key Features
 
@@ -131,27 +150,21 @@ The script elevates itself if it is not run as Administrator, and passes all par
 
 1. Creates `C:\ProgramData\Debloat`
 2. Downloads `DebloatWindows.zip` from the `main` branch of this repository
-3. Extracts the zip and runs `DebloatWindows.ps1` with the configured parameters
+3. Checks the zip's SHA-256 against `$ExpectedZipSha256` and stops if it doesn't match
+4. Extracts the zip and runs `DebloatWindows.ps1` with the configured parameters
 
 Set these variables at the top of the wrapper before deploying:
 
 ```powershell
-# Define apps to whitelist (comma-separated)
-$whitelistApps = ""
-
-# Define apps to bloat (comma-separated)
-$bloatApps = ""
-
-# Define scheduled tasks to remove (empty by default). Comma separated
-$tasksToRemove = @() -join ','
-
-# Allow start menu reset
-$startMenuReset = $true
+$WhitelistApps  = ''      # apps to keep, comma-separated
+$BloatApps      = ''      # extra apps to remove, comma-separated
+$TasksToRemove  = @()     # scheduled tasks to remove
+$StartMenuReset = 'true'
 ```
 
 Run the wrapper in the SYSTEM context using 64-bit PowerShell. In the SYSTEM context, per-user settings are applied through `HKU\<SID>` and the Default user hive rather than `HKCU`.
 
-**Note:** after changing `DebloatWindows.ps1`, rebuild `DebloatWindows.zip`. The wrapper only downloads the zip.
+**Note:** after changing `DebloatWindows.ps1`, rebuild `DebloatWindows.zip`, put its new hash (`(Get-FileHash .\DebloatWindows.zip -Algorithm SHA256).Hash`) in `$ExpectedZipSha256` in the wrapper, and upload the updated wrapper to Intune. The wrapper only downloads the zip.
 
 ## What the Script Does
 
@@ -240,13 +253,13 @@ Controlled by the `AllowStartMenuReset` parameter (default `"true"`).
 - Runs uninstalls one at a time and waits for each to complete
 - Supports non-English Windows builds (administrator group lookup by SID, localized Office and shortcut cleanup)
 - Logs uninstaller exit codes
-- Code-signed
+- Checks every downloaded file by SHA-256 hash, and every downloaded tool by its vendor's signature, before use
 
 ## Important Notes
 
 - Restart the device after the script completes.
 - Test with a pilot group before deploying widely.
-- Internet access is required to download the McAfee removal tool, the Office Deployment Tool and `Start2.bin`, and the zip file when using the Intune wrapper.
+- Internet access to `github.com` and `officecdn.microsoft.com` is required to download the McAfee removal tools, the Office Deployment Tool and `Start2.bin`, and the zip file when using the Intune wrapper.
 - OEM recovery partitions are not removed.
 - The script is designed for enterprise environments.
 - The full change history is in the `.NOTES` block at the top of `DebloatWindows.ps1`.
