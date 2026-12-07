@@ -195,6 +195,8 @@ C:\ProgramData\Debloat\Debloat.log
   Change 02/09/2026 - Uninstall change to wait for previous app to finish
   Change 03/09/2026 - Various fixed from kitleyn (https://github.com/kitleyn)
   Change 07/10/2026 - HP Uninstall fixes
+  Change 07/12/2026 - TiQHUB: Start2.bin, HPConnOpt.iss and the McAfee removal tools are downloaded from
+                      TiQHUB/Debloat-Windows and checked against a SHA-256 hash before use; signature-check fix
 N/A
 #>
 
@@ -258,10 +260,47 @@ function Test-TrustedPublisher {
     if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
     $Signature = Get-AuthenticodeSignature -LiteralPath $FilePath
     if ($Signature.Status -ne 'Valid' -or $Signature.SignerCertificate.Subject -notmatch $Publisher) {
-        write-output "Signature check failed for $FilePath (status $($Signature.Status), signer $($Signature.SignerCertificate.Subject)). Not running it."
+        # Write-Warning, not write-output: output would become part of the return value and make the check pass.
+        Write-Warning "Signature check failed for $FilePath (status $($Signature.Status), signer $($Signature.SignerCertificate.Subject)). Not running it."
         return $false
     }
     return $true
+}
+
+function Get-VerifiedDownload {
+    <# Downloads $Uri to $OutFile and keeps it only when its SHA-256 matches $Sha256. Returns $true when the file is safe to use.
+       Every file this script downloads from GitHub is hosted in TiQHUB/Debloat-Windows (the assets folder and the
+       mcafee-tools release) and pinned here by hash, so a changed or replaced file is refused instead of used as SYSTEM. #>
+    param (
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][string]$OutFile,
+        [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$Sha256
+    )
+    try {
+        if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction Stop }
+        Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Download failed for $Uri : $_"
+        return $false
+    }
+    $ActualHash = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash
+    if ($ActualHash -ne $Sha256.ToUpperInvariant()) {
+        Write-Warning "Hash mismatch for $Uri (expected $Sha256, got $ActualHash). Not using it."
+        Remove-Item -LiteralPath $OutFile -Force
+        return $false
+    }
+    return $true
+}
+
+# Files this script downloads, all hosted by TiQHUB. Originals: github.com/andrew-s-taylor/public (De-Bloat folder).
+# To update one: replace it in assets/ or in the mcafee-tools release, then update its hash here.
+$DownloadBase = 'https://github.com/TiQHUB/Debloat-Windows'
+$Downloads = @{
+    Start2      = @{ Uri = "$DownloadBase/raw/main/assets/start2.bin";                  Sha256 = 'CE8BA6CB7B7653B0C5D9BF781B0F5CD9AD21AA036ED0C2B27D15D7B10D8DE575' }
+    HPConnOpt   = @{ Uri = "$DownloadBase/raw/main/assets/HPConnOpt.iss";               Sha256 = '4175E11AF7A7C80F85F97F0A197071D8B9ABC45D1419F3EA584E0CA11A2E07EE' }
+    McAfeeClean = @{ Uri = "$DownloadBase/releases/download/mcafee-tools/mcafeeclean.zip"; Sha256 = 'CBFCD1CE6C2CCF6B297CB7C46B916EEAA9165CAB701E4C2F26A381173596256F' }
+    McCleanup   = @{ Uri = "$DownloadBase/releases/download/mcafee-tools/mccleanup.zip";   Sha256 = '231264F76973F7F9A27AD7A3BD9FEDE8451584968511F320E7FF3B5378E231B4' }
 }
 
 function Remove-CustomScheduledTasks
@@ -1727,8 +1766,11 @@ if ($AllowStartMenuReset -eq 'true')
         if ($nonAdminLoggedOn -eq $false)
         {
             MkDir -Path "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState" -Force -ErrorAction SilentlyContinue | Out-Null
-            $starturl = "https://github.com/andrew-s-taylor/public/raw/main/De-Bloat/start2.bin"
-            invoke-webrequest -uri $starturl -outfile "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\Start2.bin"
+            $start2download = "C:\ProgramData\Debloat\start2.bin"
+            if (Get-VerifiedDownload -Uri $Downloads.Start2.Uri -OutFile $start2download -Sha256 $Downloads.Start2.Sha256)
+            {
+                Copy-Item -LiteralPath $start2download -Destination "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\Start2.bin" -Force
+            }
         }
     }
 } else
@@ -2323,9 +2365,10 @@ if ($manufacturer -like "*HP*")
     ##Remove HP Connect Optimizer if setup.exe exists
     if (test-path -Path 'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe')
     {
-        invoke-webrequest -uri "https://raw.githubusercontent.com/andrew-s-taylor/public/main/De-Bloat/HPConnOpt.iss" -outfile "C:\ProgramData\Debloat\HPConnOpt.iss"
-
-        &'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe' @('-s', '-f1C:\ProgramData\Debloat\HPConnOpt.iss')
+        if (Get-VerifiedDownload -Uri $Downloads.HPConnOpt.Uri -OutFile "C:\ProgramData\Debloat\HPConnOpt.iss" -Sha256 $Downloads.HPConnOpt.Sha256)
+        {
+            &'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe' @('-s', '-f1C:\ProgramData\Debloat\HPConnOpt.iss')
+        }
     }
     ##Remove HP Data Science Stack Manager
     if (test-path -Path 'C:\Program Files\HP\Z By HP Data Science Stack Manager\Uninstall Z by HP Data Science Stack Manager.exe')
@@ -3985,16 +4028,13 @@ if ($mcafeeinstalled -eq "true")
     ##McAfee
     ### Download McAfee Consumer Product Removal Tool ###
     write-output "Downloading McAfee Removal Tool"
-    # Download Source
-    $URL = 'https://github.com/andrew-s-taylor/public/raw/main/De-Bloat/mcafeeclean.zip'
-
-    # Set Save Directory
     $destination = 'C:\ProgramData\Debloat\mcafee.zip'
 
-    #Download the file
-    Invoke-WebRequest -Uri $URL -OutFile $destination -Method Get
-
-    Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat" -Force
+    # Download and check the hash; extract only when it matches
+    if (Get-VerifiedDownload -Uri $Downloads.McAfeeClean.Uri -OutFile $destination -Sha256 $Downloads.McAfeeClean.Sha256)
+    {
+        Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat" -Force
+    }
 
     write-output "Removing McAfee"
     # Automate Removal and kill services
@@ -4004,17 +4044,14 @@ if ($mcafeeinstalled -eq "true")
     ###New MCCleanup
     ### Download McAfee Consumer Product Removal Tool ###
     write-output "Downloading McAfee Removal Tool"
-    # Download Source
-    $URL = 'https://github.com/andrew-s-taylor/public/raw/main/De-Bloat/mccleanup.zip'
-
-    # Set Save Directory
     $destination = 'C:\ProgramData\Debloat\mcafeenew.zip'
 
-    #Download the file
-    Invoke-WebRequest -Uri $URL -OutFile $destination -Method Get
-
-    New-Item -Path "C:\ProgramData\Debloat\mcnew" -ItemType Directory
-    Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat\mcnew" -Force
+    # Download and check the hash; extract only when it matches
+    if (Get-VerifiedDownload -Uri $Downloads.McCleanup.Uri -OutFile $destination -Sha256 $Downloads.McCleanup.Sha256)
+    {
+        New-Item -Path "C:\ProgramData\Debloat\mcnew" -ItemType Directory -Force | Out-Null
+        Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat\mcnew" -Force
+    }
 
     write-output "Removing McAfee"
     # Automate Removal and kill services
