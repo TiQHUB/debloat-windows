@@ -17,7 +17,7 @@
 .OUTPUTS
 C:\ProgramData\Debloat\Debloat.log
 .NOTES
-  Version:        5.6.5
+  Version:        5.6.6
   Author:         Andrew Taylor
   Twitter:        @AndrewTaylor_2
   WWW:            andrewstaylor.com
@@ -195,8 +195,15 @@ C:\ProgramData\Debloat\Debloat.log
   Change 02/09/2026 - Uninstall change to wait for previous app to finish
   Change 03/09/2026 - Various fixed from kitleyn (https://github.com/kitleyn)
   Change 07/10/2026 - HP Uninstall fixes
-  Change 07/12/2026 - TiQHUB: Start2.bin, HPConnOpt.iss and the McAfee removal tools are downloaded from
-                      TiQHUB/Debloat-Windows and checked against a SHA-256 hash before use; signature-check fix
+  Change 12/12/2026 - Added ExpressVPN to OOBE app removal
+  Change 12/12/2026 - Only run ODT Office removal if retail Office is detected
+  Change 12/12/2026 - Verify McAfee tools and start2.bin by SHA256 and ODT/McAfee by signature before use
+  Change 12/12/2026 - Chrome removal only runs if Chrome is installed, fixed 64-bit version lookup
+  Change 12/12/2026 - Removed unused Intune/user check from OOBE block and fixed skip message
+  Change 12/12/2026 - Merged duplicate OEM uninstall loops into Uninstall-MatchingPackages
+  Change 12/12/2026 - Fixed HP Wolf Security patterns never matching (regex was escaped)
+  Change 14/12/2026 - TiQHUB: start2.bin, HPConnOpt.iss and the McAfee removal tools are downloaded from
+                      TiQHUB/Debloat-Windows ($Downloads below); HPConnOpt.iss is also checked by SHA256
 N/A
 #>
 
@@ -253,41 +260,53 @@ If (Test-Path $DebloatFolder)
 
 Start-Transcript -Path "C:\ProgramData\Debloat\Debloat.log"
 
-function Test-TrustedPublisher {
-    <# True only when $FilePath has a valid Authenticode signature whose signer subject matches $Publisher.
-       Downloaded tools run as SYSTEM, so nothing runs unless the expected vendor signed it. #>
-    param ([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string]$Publisher)
-    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
-    $Signature = Get-AuthenticodeSignature -LiteralPath $FilePath
-    if ($Signature.Status -ne 'Valid' -or $Signature.SignerCertificate.Subject -notmatch $Publisher) {
-        # Write-Warning, not write-output: output would become part of the return value and make the check pass.
-        Write-Warning "Signature check failed for $FilePath (status $($Signature.Status), signer $($Signature.SignerCertificate.Subject)). Not running it."
+function Test-FileHash
+{
+    ##Check a downloaded file matches the expected SHA256 before it is used
+    ##NOTE: Update the expected hash whenever the file in the repo is updated
+    param (
+        [string]$Path,
+        [string]$ExpectedHash
+    )
+
+    if (-not (Test-Path -Path $Path -PathType Leaf))
+    {
+        Write-Host "Hash check failed: $Path not found"
+        return $false
+    }
+    $actualHash = (Get-FileHash -Path $Path -Algorithm SHA256).Hash
+    if ($actualHash -ne $ExpectedHash)
+    {
+        Write-Host "Hash check failed for $Path. Expected $ExpectedHash, got $actualHash"
         return $false
     }
     return $true
 }
 
-function Get-VerifiedDownload {
-    <# Downloads $Uri to $OutFile and keeps it only when its SHA-256 matches $Sha256. Returns $true when the file is safe to use.
-       Every file this script downloads from GitHub is hosted in TiQHUB/Debloat-Windows (the assets folder and the
-       mcafee-tools release) and pinned here by hash, so a changed or replaced file is refused instead of used as SYSTEM. #>
+function Test-FileSignature
+{
+    ##Check an executable has a valid Authenticode signature from the expected publisher before running it
     param (
-        [Parameter(Mandatory)][string]$Uri,
-        [Parameter(Mandatory)][string]$OutFile,
-        [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$Sha256
+        [string]$Path,
+        [string]$Publisher
     )
-    try {
-        if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction Stop }
-        Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
-    }
-    catch {
-        Write-Warning "Download failed for $Uri : $_"
+
+    if (-not (Test-Path -Path $Path -PathType Leaf))
+    {
+        Write-Host "Signature check failed: $Path not found"
         return $false
     }
-    $ActualHash = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash
-    if ($ActualHash -ne $Sha256.ToUpperInvariant()) {
-        Write-Warning "Hash mismatch for $Uri (expected $Sha256, got $ActualHash). Not using it."
-        Remove-Item -LiteralPath $OutFile -Force
+    $signature = Get-AuthenticodeSignature -FilePath $Path
+    if ($signature.Status -ne 'Valid')
+    {
+        Write-Host "Signature check failed for $Path. Status: $($signature.Status)"
+        return $false
+    }
+    ##Windows quotes subject values containing commas, e.g. O="McAfee, LLC"
+    $publisherPattern = 'O="?' + [regex]::Escape($Publisher) + '"?(,|$)'
+    if ($signature.SignerCertificate.Subject -notmatch $publisherPattern)
+    {
+        Write-Host "Signature check failed for $Path. Unexpected signer: $($signature.SignerCertificate.Subject)"
         return $false
     }
     return $true
@@ -1766,11 +1785,20 @@ if ($AllowStartMenuReset -eq 'true')
         if ($nonAdminLoggedOn -eq $false)
         {
             MkDir -Path "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState" -Force -ErrorAction SilentlyContinue | Out-Null
-            $start2download = "C:\ProgramData\Debloat\start2.bin"
-            if (Get-VerifiedDownload -Uri $Downloads.Start2.Uri -OutFile $start2download -Sha256 $Downloads.Start2.Sha256)
+            $starturl = $Downloads.Start2.Uri
+            ##Download to the Debloat folder first and only copy into the Default profile if the hash matches
+            ##NOTE: The hash lives in $Downloads at the top of the script
+            $start2Hash = $Downloads.Start2.Sha256
+            $start2Download = "C:\ProgramData\Debloat\start2.bin"
+            invoke-webrequest -uri $starturl -outfile $start2Download -UseBasicParsing
+            if (Test-FileHash -Path $start2Download -ExpectedHash $start2Hash)
             {
-                Copy-Item -LiteralPath $start2download -Destination "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\Start2.bin" -Force
+                Copy-Item -Path $start2Download -Destination "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\Start2.bin" -Force
+            } else
+            {
+                write-output "start2.bin failed verification, skipping Start Menu layout"
             }
+            Remove-Item -Path $start2Download -Force -ErrorAction SilentlyContinue
         }
     }
 } else
@@ -2204,6 +2232,186 @@ function UninstallAppFull
     }
 }
 
+function Uninstall-MatchingPackages
+{
+    ##Find installed apps whose DisplayName contains each pattern and uninstall them
+    ##Patterns can be strings or hashtables with Name, optional MinVersion and optional Regex
+    ##Name is matched as plain text unless Regex = $true, in which case it is used as a regular expression
+    param (
+        [array]$Patterns
+    )
+
+    foreach ($pattern in $Patterns)
+    {
+        if ($pattern -is [hashtable])
+        {
+            $patternName = $pattern.Name
+            $minVersion = $pattern.MinVersion
+            $isRegex = [bool]$pattern.Regex
+        } else
+        {
+            $patternName = $pattern
+            $minVersion = $null
+            $isRegex = $false
+        }
+        if ($isRegex)
+        {
+            $matchPattern = $patternName
+        } else
+        {
+            $matchPattern = [regex]::Escape($patternName)
+        }
+        Write-Output "Checking for packages matching pattern: $patternName"
+
+        # Search for matching packages in the registry
+        $matchingPackages = @()
+
+        # Check in 32-bit and 64-bit registry locations
+        $registryPaths = @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+        )
+
+        foreach ($registryPath in $registryPaths)
+        {
+            $packages = Get-ItemProperty -Path $registryPath -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -match $matchPattern }
+
+            # Filter by minimum version if specified
+            if ($minVersion -and $packages)
+            {
+                $packages = $packages | Where-Object {
+                    if ($_.DisplayVersion)
+                    {
+                        try
+                        {
+                            [version]$_.DisplayVersion -ge [version]$minVersion
+                        } catch
+                        {
+                            # If version comparison fails, include it anyway for safety
+                            $true
+                        }
+                    } else
+                    {
+                        # If no version information, include it for safety
+                        $true
+                    }
+                }
+            }
+
+            $matchingPackages += $packages
+        }
+
+        if ($matchingPackages.Count -eq 0)
+        {
+            Write-Output "No packages found matching pattern: $patternName"
+            continue
+        }
+
+        Write-Output "Found $($matchingPackages.Count) package(s) matching pattern: $patternName"
+
+        # Process each matching package
+        foreach ($package in $matchingPackages)
+        {
+            $displayName = $package.DisplayName
+            $uninstallString = $package.UninstallString
+            $quietUninstallString = $package.QuietUninstallString
+            $version = $package.DisplayVersion
+
+            Write-Output "Attempting to uninstall: $displayName (Version: $version)"
+
+            # Try to use the UninstallAppFull function first
+            Write-Output "Trying to uninstall via UninstallAppFull..."
+            UninstallAppFull -appName $displayName
+
+            ##Skip the fallback if UninstallAppFull already removed the app
+            if (-not (Test-Path $package.PSPath))
+            {
+                Write-Output "$displayName removed by UninstallAppFull, skipping fallback"
+                continue
+            }
+
+            # If UninstallAppFull doesn't work, fall back to direct uninstallation
+            # Check if uninstall string exists and attempt uninstall
+            if ($quietUninstallString)
+            {
+                Write-Output "Using quiet uninstall string: $quietUninstallString"
+                try
+                {
+                    if ($quietUninstallString -match "msiexec")
+                    {
+                        # For MSI-based uninstalls, add /quiet
+                        $uninstallCommand = $quietUninstallString + " /quiet"
+                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
+                    } else
+                    {
+                        # For EXE-based uninstalls
+                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
+                        $parsedQuiet = @(parseExeUninstall -exeString $quietUninstallString)
+                        $uninstallExe = $parsedQuiet[0].Trim('"')
+                        $uninstallArgs = @($parsedQuiet | Select-Object -Skip 1)
+
+                        $quietStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
+                        if ($uninstallArgs.Count -gt 0)
+                        {
+                            $quietStartParams['ArgumentList'] = $uninstallArgs
+                        }
+                        Start-Process @quietStartParams
+                    }
+                    Write-Output "Quiet uninstall completed for: $displayName"
+                } catch
+                {
+                    Write-Output "Error during quiet uninstall: $_"
+                }
+            } elseif ($uninstallString)
+            {
+                Write-Output "Using standard uninstall string: $uninstallString"
+                try
+                {
+                    if ($uninstallString -match "msiexec")
+                    {
+                        # For MSI-based uninstalls, add /quiet
+                        if ($uninstallString -match "/I{")
+                        {
+                            # Change /I to /X for uninstall if needed
+                            $uninstallString = $uninstallString -replace "/I", "/X"
+                        }
+                        $uninstallCommand = $uninstallString + " /quiet"
+                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
+                    } else
+                    {
+                        # For EXE-based uninstalls
+                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
+                        $parsedStandard = @(parseExeUninstall -exeString $uninstallString)
+                        $uninstallExe = $parsedStandard[0].Trim('"')
+                        $uninstallArgs = @($parsedStandard | Select-Object -Skip 1)
+
+                        # Add silent parameters for common installers
+                        if ($uninstallString -match "uninstall.exe|uninst.exe|setup.exe|installer.exe")
+                        {
+                            $uninstallArgs += @("/S", "/silent", "/quiet", "/uninstall")
+                        }
+
+                        $standardStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
+                        if ($uninstallArgs.Count -gt 0)
+                        {
+                            $standardStartParams['ArgumentList'] = $uninstallArgs
+                        }
+                        Start-Process @standardStartParams
+                    }
+                    Write-Output "Standard uninstall completed for: $displayName"
+                } catch
+                {
+                    Write-Output "Error during standard uninstall: $_"
+                }
+            } else
+            {
+                Write-Output "No uninstall string found for: $displayName"
+            }
+        }
+    }
+}
+
 function Test-ProcessCritical
 {
     # $true if any of the given processes is marked CRITICAL - terminating one bugchecks Windows
@@ -2365,9 +2573,14 @@ if ($manufacturer -like "*HP*")
     ##Remove HP Connect Optimizer if setup.exe exists
     if (test-path -Path 'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe')
     {
-        if (Get-VerifiedDownload -Uri $Downloads.HPConnOpt.Uri -OutFile "C:\ProgramData\Debloat\HPConnOpt.iss" -Sha256 $Downloads.HPConnOpt.Sha256)
+        $hpConnOptIss = "C:\ProgramData\Debloat\HPConnOpt.iss"
+        invoke-webrequest -uri $Downloads.HPConnOpt.Uri -outfile $hpConnOptIss -UseBasicParsing
+        if (Test-FileHash -Path $hpConnOptIss -ExpectedHash $Downloads.HPConnOpt.Sha256)
         {
-            &'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe' @('-s', '-f1C:\ProgramData\Debloat\HPConnOpt.iss')
+            &'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe' @('-s', "-f1$hpConnOptIss")
+        } else
+        {
+            write-output "HPConnOpt.iss failed verification, skipping HP Connection Optimizer removal"
         }
     }
     ##Remove HP Data Science Stack Manager
@@ -2417,165 +2630,14 @@ if ($manufacturer -like "*HP*")
     # Define packages and criteria
     $packagePatterns = @(
         @{ Name = "HP Client Security Manager"; MinVersion = "10.0.0" },
-        @{ Name = "HP Wolf Security(?!.*Console)" },
-        @{ Name = "HP Wolf Security.*Console" },
+        ##Regex: Wolf Security components except the Console first, then the Console
+        @{ Name = "^HP Wolf Security(?!.*Console)"; Regex = $true },
+        @{ Name = "^HP Wolf Security.*Console"; Regex = $true },
         @{ Name = "HP Security Update Service" }
     )
 
     # Process each package pattern
-    foreach ($pattern in $packagePatterns)
-    {
-        $patternName = $pattern.Name
-        $minVersion = $pattern.MinVersion
-        Write-Output "Checking for packages matching pattern: $patternName"
-
-        # Search for matching packages in the registry
-        $matchingPackages = @()
-
-        # Check in 32-bit and 64-bit registry locations
-        $registryPaths = @(
-            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-            "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-        )
-
-        foreach ($registryPath in $registryPaths)
-        {
-            $packages = Get-ItemProperty -Path $registryPath -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -match [regex]::Escape($patternName) }
-
-            # Filter by minimum version if specified
-            if ($minVersion -and $packages)
-            {
-                $packages = $packages | Where-Object {
-                    if ($_.DisplayVersion)
-                    {
-                        try
-                        {
-                            [version]$_.DisplayVersion -ge [version]$minVersion
-                        } catch
-                        {
-                            # If version comparison fails, include it anyway for safety
-                            $true
-                        }
-                    } else
-                    {
-                        # If no version information, include it for safety
-                        $true
-                    }
-                }
-            }
-
-            $matchingPackages += $packages
-        }
-
-        if ($matchingPackages.Count -eq 0)
-        {
-            Write-Output "No packages found matching pattern: $patternName"
-            continue
-        }
-
-        Write-Output "Found $($matchingPackages.Count) package(s) matching pattern: $patternName"
-
-        # Process each matching package
-        foreach ($package in $matchingPackages)
-        {
-            $displayName = $package.DisplayName
-            $uninstallString = $package.UninstallString
-            $quietUninstallString = $package.QuietUninstallString
-            $version = $package.DisplayVersion
-
-            Write-Output "Attempting to uninstall: $displayName (Version: $version)"
-
-            # Try to use the UninstallAppFull function first
-            Write-Output "Trying to uninstall via UninstallAppFull..."
-            UninstallAppFull -appName $displayName
-
-            ##Skip the fallback if UninstallAppFull already removed the app
-            if (-not (Test-Path $package.PSPath))
-            {
-                Write-Output "$displayName removed by UninstallAppFull, skipping fallback"
-                continue
-            }
-
-            # If UninstallAppFull doesn't work, fall back to direct uninstallation
-            # Check if uninstall string exists and attempt uninstall
-            if ($quietUninstallString)
-            {
-                Write-Output "Using quiet uninstall string: $quietUninstallString"
-                try
-                {
-                    if ($quietUninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        $uninstallCommand = $quietUninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedQuiet = @(parseExeUninstall -exeString $quietUninstallString)
-                        $uninstallExe = $parsedQuiet[0].Trim('"')
-                        $uninstallArgs = @($parsedQuiet | Select-Object -Skip 1)
-
-                        $quietStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $quietStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @quietStartParams
-                    }
-                    Write-Output "Quiet uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during quiet uninstall: $_"
-                }
-            } elseif ($uninstallString)
-            {
-                Write-Output "Using standard uninstall string: $uninstallString"
-                try
-                {
-                    if ($uninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        if ($uninstallString -match "/I{")
-                        {
-                            # Change /I to /X for uninstall if needed
-                            $uninstallString = $uninstallString -replace "/I", "/X"
-                        }
-                        $uninstallCommand = $uninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedStandard = @(parseExeUninstall -exeString $uninstallString)
-                        $uninstallExe = $parsedStandard[0].Trim('"')
-                        $uninstallArgs = @($parsedStandard | Select-Object -Skip 1)
-
-                        # Add silent parameters for common installers
-                        if ($uninstallString -match "uninstall.exe|uninst.exe|setup.exe|installer.exe")
-                        {
-                            $uninstallArgs += @("/S", "/silent", "/quiet", "/uninstall")
-                        }
-
-                        $standardStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $standardStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @standardStartParams
-                    }
-                    Write-Output "Standard uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during standard uninstall: $_"
-                }
-            } else
-            {
-                Write-Output "No uninstall string found for: $displayName"
-            }
-        }
-    }
+    Uninstall-MatchingPackages -Patterns $packagePatterns
 
     ##Use Winget to catch Wolf Security
     ##    Write-Output "Attempting to uninstall HP Wolf Security via Winget"
@@ -2745,159 +2807,7 @@ if ($manufacturer -like "*Dell*")
     }
 
     # Process each package pattern
-    foreach ($pattern in $uninstallPrograms)
-    {
-        $patternName = $pattern
-        $minVersion = $pattern.MinVersion
-        Write-Output "Checking for packages matching pattern: $patternName"
-
-        # Search for matching packages in the registry
-        $matchingPackages = @()
-
-        # Check in 32-bit and 64-bit registry locations
-        $registryPaths = @(
-            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-            "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-        )
-
-        foreach ($registryPath in $registryPaths)
-        {
-            $packages = Get-ItemProperty -Path $registryPath -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -match [regex]::Escape($patternName) }
-
-            # Filter by minimum version if specified
-            if ($minVersion -and $packages)
-            {
-                $packages = $packages | Where-Object {
-                    if ($_.DisplayVersion)
-                    {
-                        try
-                        {
-                            [version]$_.DisplayVersion -ge [version]$minVersion
-                        } catch
-                        {
-                            # If version comparison fails, include it anyway for safety
-                            $true
-                        }
-                    } else
-                    {
-                        # If no version information, include it for safety
-                        $true
-                    }
-                }
-            }
-
-            $matchingPackages += $packages
-        }
-
-        if ($matchingPackages.Count -eq 0)
-        {
-            Write-Output "No packages found matching pattern: $patternName"
-            continue
-        }
-
-        Write-Output "Found $($matchingPackages.Count) package(s) matching pattern: $patternName"
-
-        # Process each matching package
-        foreach ($package in $matchingPackages)
-        {
-            $displayName = $package.DisplayName
-            $uninstallString = $package.UninstallString
-            $quietUninstallString = $package.QuietUninstallString
-            $version = $package.DisplayVersion
-
-            Write-Output "Attempting to uninstall: $displayName (Version: $version)"
-
-            # Try to use the UninstallAppFull function first
-            Write-Output "Trying to uninstall via UninstallAppFull..."
-            UninstallAppFull -appName $displayName
-
-            ##Skip the fallback if UninstallAppFull already removed the app
-            if (-not (Test-Path $package.PSPath))
-            {
-                Write-Output "$displayName removed by UninstallAppFull, skipping fallback"
-                continue
-            }
-
-            # If UninstallAppFull doesn't work, fall back to direct uninstallation
-            # Check if uninstall string exists and attempt uninstall
-            if ($quietUninstallString)
-            {
-                Write-Output "Using quiet uninstall string: $quietUninstallString"
-                try
-                {
-                    if ($quietUninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        $uninstallCommand = $quietUninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedQuiet = @(parseExeUninstall -exeString $quietUninstallString)
-                        $uninstallExe = $parsedQuiet[0].Trim('"')
-                        $uninstallArgs = @($parsedQuiet | Select-Object -Skip 1)
-
-                        $quietStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $quietStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @quietStartParams
-                    }
-                    Write-Output "Quiet uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during quiet uninstall: $_"
-                }
-            } elseif ($uninstallString)
-            {
-                Write-Output "Using standard uninstall string: $uninstallString"
-                try
-                {
-                    if ($uninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        if ($uninstallString -match "/I{")
-                        {
-                            # Change /I to /X for uninstall if needed
-                            $uninstallString = $uninstallString -replace "/I", "/X"
-                        }
-                        $uninstallCommand = $uninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedStandard = @(parseExeUninstall -exeString $uninstallString)
-                        $uninstallExe = $parsedStandard[0].Trim('"')
-                        $uninstallArgs = @($parsedStandard | Select-Object -Skip 1)
-
-                        # Add silent parameters for common installers
-                        if ($uninstallString -match "uninstall.exe|uninst.exe|setup.exe|installer.exe")
-                        {
-                            $uninstallArgs += @("/S", "/silent", "/quiet", "/uninstall")
-                        }
-
-                        $standardStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $standardStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @standardStartParams
-                    }
-                    Write-Output "Standard uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during standard uninstall: $_"
-                }
-            } else
-            {
-                Write-Output "No uninstall string found for: $displayName"
-            }
-        }
-    }
+    Uninstall-MatchingPackages -Patterns $uninstallPrograms
 
     ##Belt and braces, remove via CIM too
     #foreach ($program in $UninstallPrograms) {
@@ -3472,159 +3382,7 @@ if ($manufacturer -like "*Samsung*")
 
 
     # Process each package pattern
-    foreach ($pattern in $uninstallPrograms)
-    {
-        $patternName = $pattern
-        $minVersion = $pattern.MinVersion
-        Write-Output "Checking for packages matching pattern: $patternName"
-
-        # Search for matching packages in the registry
-        $matchingPackages = @()
-
-        # Check in 32-bit and 64-bit registry locations
-        $registryPaths = @(
-            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-            "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-        )
-
-        foreach ($registryPath in $registryPaths)
-        {
-            $packages = Get-ItemProperty -Path $registryPath -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -match [regex]::Escape($patternName) }
-
-            # Filter by minimum version if specified
-            if ($minVersion -and $packages)
-            {
-                $packages = $packages | Where-Object {
-                    if ($_.DisplayVersion)
-                    {
-                        try
-                        {
-                            [version]$_.DisplayVersion -ge [version]$minVersion
-                        } catch
-                        {
-                            # If version comparison fails, include it anyway for safety
-                            $true
-                        }
-                    } else
-                    {
-                        # If no version information, include it for safety
-                        $true
-                    }
-                }
-            }
-
-            $matchingPackages += $packages
-        }
-
-        if ($matchingPackages.Count -eq 0)
-        {
-            Write-Output "No packages found matching pattern: $patternName"
-            continue
-        }
-
-        Write-Output "Found $($matchingPackages.Count) package(s) matching pattern: $patternName"
-
-        # Process each matching package
-        foreach ($package in $matchingPackages)
-        {
-            $displayName = $package.DisplayName
-            $uninstallString = $package.UninstallString
-            $quietUninstallString = $package.QuietUninstallString
-            $version = $package.DisplayVersion
-
-            Write-Output "Attempting to uninstall: $displayName (Version: $version)"
-
-            # Try to use the UninstallAppFull function first
-            Write-Output "Trying to uninstall via UninstallAppFull..."
-            UninstallAppFull -appName $displayName
-
-            ##Skip the fallback if UninstallAppFull already removed the app
-            if (-not (Test-Path $package.PSPath))
-            {
-                Write-Output "$displayName removed by UninstallAppFull, skipping fallback"
-                continue
-            }
-
-            # If UninstallAppFull doesn't work, fall back to direct uninstallation
-            # Check if uninstall string exists and attempt uninstall
-            if ($quietUninstallString)
-            {
-                Write-Output "Using quiet uninstall string: $quietUninstallString"
-                try
-                {
-                    if ($quietUninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        $uninstallCommand = $quietUninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedQuiet = @(parseExeUninstall -exeString $quietUninstallString)
-                        $uninstallExe = $parsedQuiet[0].Trim('"')
-                        $uninstallArgs = @($parsedQuiet | Select-Object -Skip 1)
-
-                        $quietStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $quietStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @quietStartParams
-                    }
-                    Write-Output "Quiet uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during quiet uninstall: $_"
-                }
-            } elseif ($uninstallString)
-            {
-                Write-Output "Using standard uninstall string: $uninstallString"
-                try
-                {
-                    if ($uninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        if ($uninstallString -match "/I{")
-                        {
-                            # Change /I to /X for uninstall if needed
-                            $uninstallString = $uninstallString -replace "/I", "/X"
-                        }
-                        $uninstallCommand = $uninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedStandard = @(parseExeUninstall -exeString $uninstallString)
-                        $uninstallExe = $parsedStandard[0].Trim('"')
-                        $uninstallArgs = @($parsedStandard | Select-Object -Skip 1)
-
-                        # Add silent parameters for common installers
-                        if ($uninstallString -match "uninstall.exe|uninst.exe|setup.exe|installer.exe")
-                        {
-                            $uninstallArgs += @("/S", "/silent", "/quiet", "/uninstall")
-                        }
-
-                        $standardStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $standardStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @standardStartParams
-                    }
-                    Write-Output "Standard uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during standard uninstall: $_"
-                }
-            } else
-            {
-                Write-Output "No uninstall string found for: $displayName"
-            }
-        }
-    }
+    Uninstall-MatchingPackages -Patterns $uninstallPrograms
 
     write-output "Removed Samsung bloat"
 }
@@ -3721,161 +3479,9 @@ if ($manufacturer -like "*Acer*")
 
 
     # Process each package pattern
-    foreach ($pattern in $uninstallPrograms)
-    {
-        $patternName = $pattern
-        $minVersion = $pattern.MinVersion
-        Write-Output "Checking for packages matching pattern: $patternName"
+    Uninstall-MatchingPackages -Patterns $uninstallPrograms
 
-        # Search for matching packages in the registry
-        $matchingPackages = @()
-
-        # Check in 32-bit and 64-bit registry locations
-        $registryPaths = @(
-            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-            "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-        )
-
-        foreach ($registryPath in $registryPaths)
-        {
-            $packages = Get-ItemProperty -Path $registryPath -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -match [regex]::Escape($patternName) }
-
-            # Filter by minimum version if specified
-            if ($minVersion -and $packages)
-            {
-                $packages = $packages | Where-Object {
-                    if ($_.DisplayVersion)
-                    {
-                        try
-                        {
-                            [version]$_.DisplayVersion -ge [version]$minVersion
-                        } catch
-                        {
-                            # If version comparison fails, include it anyway for safety
-                            $true
-                        }
-                    } else
-                    {
-                        # If no version information, include it for safety
-                        $true
-                    }
-                }
-            }
-
-            $matchingPackages += $packages
-        }
-
-        if ($matchingPackages.Count -eq 0)
-        {
-            Write-Output "No packages found matching pattern: $patternName"
-            continue
-        }
-
-        Write-Output "Found $($matchingPackages.Count) package(s) matching pattern: $patternName"
-
-        # Process each matching package
-        foreach ($package in $matchingPackages)
-        {
-            $displayName = $package.DisplayName
-            $uninstallString = $package.UninstallString
-            $quietUninstallString = $package.QuietUninstallString
-            $version = $package.DisplayVersion
-
-            Write-Output "Attempting to uninstall: $displayName (Version: $version)"
-
-            # Try to use the UninstallAppFull function first
-            Write-Output "Trying to uninstall via UninstallAppFull..."
-            UninstallAppFull -appName $displayName
-
-            ##Skip the fallback if UninstallAppFull already removed the app
-            if (-not (Test-Path $package.PSPath))
-            {
-                Write-Output "$displayName removed by UninstallAppFull, skipping fallback"
-                continue
-            }
-
-            # If UninstallAppFull doesn't work, fall back to direct uninstallation
-            # Check if uninstall string exists and attempt uninstall
-            if ($quietUninstallString)
-            {
-                Write-Output "Using quiet uninstall string: $quietUninstallString"
-                try
-                {
-                    if ($quietUninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        $uninstallCommand = $quietUninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedQuiet = @(parseExeUninstall -exeString $quietUninstallString)
-                        $uninstallExe = $parsedQuiet[0].Trim('"')
-                        $uninstallArgs = @($parsedQuiet | Select-Object -Skip 1)
-
-                        $quietStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $quietStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @quietStartParams
-                    }
-                    Write-Output "Quiet uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during quiet uninstall: $_"
-                }
-            } elseif ($uninstallString)
-            {
-                Write-Output "Using standard uninstall string: $uninstallString"
-                try
-                {
-                    if ($uninstallString -match "msiexec")
-                    {
-                        # For MSI-based uninstalls, add /quiet
-                        if ($uninstallString -match "/I{")
-                        {
-                            # Change /I to /X for uninstall if needed
-                            $uninstallString = $uninstallString -replace "/I", "/X"
-                        }
-                        $uninstallCommand = $uninstallString + " /quiet"
-                        Start-Process "cmd.exe" -ArgumentList "/c $uninstallCommand" -Wait -NoNewWindow
-                    } else
-                    {
-                        # For EXE-based uninstalls
-                        ##Use parseExeUninstall so quoted paths containing spaces parse correctly
-                        $parsedStandard = @(parseExeUninstall -exeString $uninstallString)
-                        $uninstallExe = $parsedStandard[0].Trim('"')
-                        $uninstallArgs = @($parsedStandard | Select-Object -Skip 1)
-
-                        # Add silent parameters for common installers
-                        if ($uninstallString -match "uninstall.exe|uninst.exe|setup.exe|installer.exe")
-                        {
-                            $uninstallArgs += @("/S", "/silent", "/quiet", "/uninstall")
-                        }
-
-                        $standardStartParams = @{ FilePath = $uninstallExe; Wait = $true; NoNewWindow = $true }
-                        if ($uninstallArgs.Count -gt 0)
-                        {
-                            $standardStartParams['ArgumentList'] = $uninstallArgs
-                        }
-                        Start-Process @standardStartParams
-                    }
-                    Write-Output "Standard uninstall completed for: $displayName"
-                } catch
-                {
-                    Write-Output "Error during standard uninstall: $_"
-                }
-            } else
-            {
-                Write-Output "No uninstall string found for: $displayName"
-            }
-        }
-    }
-
-    write-output "Removed Samsung bloat"
+    write-output "Removed Acer bloat"
 }
 
 ##Remove bookmarks
@@ -4028,35 +3634,69 @@ if ($mcafeeinstalled -eq "true")
     ##McAfee
     ### Download McAfee Consumer Product Removal Tool ###
     write-output "Downloading McAfee Removal Tool"
-    $destination = 'C:\ProgramData\Debloat\mcafee.zip'
+    # Download Source
+    $URL = $Downloads.McAfeeClean.Uri
 
-    # Download and check the hash; extract only when it matches
-    if (Get-VerifiedDownload -Uri $Downloads.McAfeeClean.Uri -OutFile $destination -Sha256 $Downloads.McAfeeClean.Sha256)
+    # Set Save Directory
+    $destination = 'C:\ProgramData\Debloat\mcafee.zip'
+    ##NOTE: The hash lives in $Downloads at the top of the script
+    $mcafeeZipHash = $Downloads.McAfeeClean.Sha256
+
+    #Download the file
+    Invoke-WebRequest -Uri $URL -OutFile $destination -Method Get -UseBasicParsing
+
+    ##Only extract and run the tool if the zip matches the expected hash and the exe is signed by McAfee
+    $mcafeeVerified = $false
+    if (Test-FileHash -Path $destination -ExpectedHash $mcafeeZipHash)
     {
         Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat" -Force
+        $mcafeeVerified = Test-FileSignature -Path "C:\ProgramData\Debloat\Mccleanup.exe" -Publisher "McAfee, LLC"
     }
 
-    write-output "Removing McAfee"
-    # Automate Removal and kill services
-    if (Test-TrustedPublisher -FilePath "C:\ProgramData\Debloat\Mccleanup.exe" -Publisher 'McAfee') { start-process "C:\ProgramData\Debloat\Mccleanup.exe" -ArgumentList "-p StopServices,MFSY,PEF,MXD,CSP,Sustainability,MOCP,MFP,APPSTATS,Auth,EMproxy,FWdiver,HW,MAS,MAT,MBK,MCPR,McProxy,McSvcHost,VUL,MHN,MNA,MOBK,MPFP,MPFPCU,MPS,SHRED,MPSCU,MQC,MQCCU,MSAD,MSHR,MSK,MSKCU,MWL,NMC,RedirSvc,VS,REMEDIATION,MSC,YAP,TRUEKEY,LAM,PCB,Symlink,SafeConnect,MGS,WMIRemover,RESIDUEFWDRIVER,Redir,MSHR,WPS,MSSPlus -v -s" }
-    write-output "McAfee Removal Tool has been run"
+    if ($mcafeeVerified)
+    {
+        write-output "Removing McAfee"
+        # Automate Removal and kill services
+        start-process "C:\ProgramData\Debloat\Mccleanup.exe" -ArgumentList "-p StopServices,MFSY,PEF,MXD,CSP,Sustainability,MOCP,MFP,APPSTATS,Auth,EMproxy,FWdiver,HW,MAS,MAT,MBK,MCPR,McProxy,McSvcHost,VUL,MHN,MNA,MOBK,MPFP,MPFPCU,MPS,SHRED,MPSCU,MQC,MQCCU,MSAD,MSHR,MSK,MSKCU,MWL,NMC,RedirSvc,VS,REMEDIATION,MSC,YAP,TRUEKEY,LAM,PCB,Symlink,SafeConnect,MGS,WMIRemover,RESIDUEFWDRIVER,Redir,MSHR,WPS,MSSPlus -v -s"
+        write-output "McAfee Removal Tool has been run"
+    } else
+    {
+        write-output "McAfee Removal Tool failed verification, skipping"
+    }
 
     ###New MCCleanup
     ### Download McAfee Consumer Product Removal Tool ###
     write-output "Downloading McAfee Removal Tool"
-    $destination = 'C:\ProgramData\Debloat\mcafeenew.zip'
+    # Download Source
+    $URL = $Downloads.McCleanup.Uri
 
-    # Download and check the hash; extract only when it matches
-    if (Get-VerifiedDownload -Uri $Downloads.McCleanup.Uri -OutFile $destination -Sha256 $Downloads.McCleanup.Sha256)
+    # Set Save Directory
+    $destination = 'C:\ProgramData\Debloat\mcafeenew.zip'
+    ##NOTE: The hash lives in $Downloads at the top of the script
+    $mcafeeNewZipHash = $Downloads.McCleanup.Sha256
+
+    #Download the file
+    Invoke-WebRequest -Uri $URL -OutFile $destination -Method Get -UseBasicParsing
+
+    ##Only extract and run the tool if the zip matches the expected hash and the exe is signed by McAfee
+    $mcafeeNewVerified = $false
+    if (Test-FileHash -Path $destination -ExpectedHash $mcafeeNewZipHash)
     {
         New-Item -Path "C:\ProgramData\Debloat\mcnew" -ItemType Directory -Force | Out-Null
         Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat\mcnew" -Force
+        $mcafeeNewVerified = Test-FileSignature -Path "C:\ProgramData\Debloat\mcnew\Mccleanup.exe" -Publisher "McAfee, LLC"
     }
 
-    write-output "Removing McAfee"
-    # Automate Removal and kill services
-    if (Test-TrustedPublisher -FilePath "C:\ProgramData\Debloat\mcnew\Mccleanup.exe" -Publisher 'McAfee') { start-process "C:\ProgramData\Debloat\mcnew\Mccleanup.exe" -ArgumentList "-p StopServices,MFSY,PEF,MXD,CSP,Sustainability,MOCP,MFP,APPSTATS,Auth,EMproxy,FWdiver,HW,MAS,MAT,MBK,MCPR,McProxy,McSvcHost,VUL,MHN,MNA,MOBK,MPFP,MPFPCU,MPS,SHRED,MPSCU,MQC,MQCCU,MSAD,MSHR,MSK,MSKCU,MWL,NMC,RedirSvc,VS,REMEDIATION,MSC,YAP,TRUEKEY,LAM,PCB,Symlink,SafeConnect,MGS,WMIRemover,RESIDUE -v -s" }
-    write-output "McAfee Removal Tool has been run"
+    if ($mcafeeNewVerified)
+    {
+        write-output "Removing McAfee"
+        # Automate Removal and kill services
+        start-process "C:\ProgramData\Debloat\mcnew\Mccleanup.exe" -ArgumentList "-p StopServices,MFSY,PEF,MXD,CSP,Sustainability,MOCP,MFP,APPSTATS,Auth,EMproxy,FWdiver,HW,MAS,MAT,MBK,MCPR,McProxy,McSvcHost,VUL,MHN,MNA,MOBK,MPFP,MPFPCU,MPS,SHRED,MPSCU,MQC,MQCCU,MSAD,MSHR,MSK,MSKCU,MWL,NMC,RedirSvc,VS,REMEDIATION,MSC,YAP,TRUEKEY,LAM,PCB,Symlink,SafeConnect,MGS,WMIRemover,RESIDUE -v -s"
+        write-output "McAfee Removal Tool has been run"
+    } else
+    {
+        write-output "McAfee Removal Tool (new) failed verification, skipping"
+    }
 
     $InstalledPrograms = $allstring | Where-Object { ($_.Name -like "*McAfee*") -and ($_.Name -notlike "*WebAdvisor*") }
     $InstalledPrograms | ForEach-Object {
@@ -4129,23 +3769,8 @@ if ($mcafeeinstalled -eq "true")
 
 ##Look for anything else
 
-##Make sure Intune hasn't installed anything so we don't remove installed apps
+##Only remove these apps during OOBE so we don't remove apps a user or Intune has installed
 
-$intunepath = "HKLM:\SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps"
-$intunecomplete = @(Get-ChildItem $intunepath).count
-$userpath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
-$userprofiles = Get-ChildItem $userpath | Get-ItemProperty
-
-$nonAdminLoggedOn = $false
-foreach ($user in $userprofiles)
-{
-    # Exclude default, system, and network service profiles, and the Administrator profile
-    if ($user.PSChildName -notin '.DEFAULT', 'S-1-5-18', 'S-1-5-19', 'S-1-5-20' -and $user.PSChildName -notmatch 'S-1-5-21-\d+-\d+-\d+-500')
-    {
-        $nonAdminLoggedOn = $true
-        break
-    }
-}
 $TypeDef = @"
 
 using System;
@@ -4175,7 +3800,7 @@ if ($IsOOBEComplete -eq 0)
     write-output "Still in OOBE, continue"
     ##Apps to remove - NOTE: Chrome has an unusual uninstall so sort on it's own
     $blacklistapps = @(
-
+        "ExpressVPN"
     )
 
 
@@ -4187,38 +3812,31 @@ if ($IsOOBEComplete -eq 0)
     }
 
 
-    ##Remove Chrome
-    $chrome32path = "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Google Chrome"
+    ##Remove Chrome (32-bit and 64-bit installs register in different places)
+    $chromeInstalls = @(
+        @{ RegPath = "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Google Chrome"; Directory = ${env:ProgramFiles(x86)} },
+        @{ RegPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Google Chrome"; Directory = ${env:ProgramFiles} }
+    )
 
-    if ($null -ne $chrome32path)
+    foreach ($chromeInstall in $chromeInstalls)
     {
-
-        $versions = (Get-ItemProperty -path 'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Google Chrome').version
-        ForEach ($version in $versions)
+        if (Test-Path -Path $chromeInstall.RegPath)
         {
-            write-output "Found Chrome version $version"
-            $directory = ${env:ProgramFiles(x86)}
-            write-output "Removing Chrome"
-            Start-Process "$directory\Google\Chrome\Application\$version\Installer\setup.exe" -argumentlist  "--uninstall --multi-install --chrome --system-level --force-uninstall"
+            $versions = (Get-ItemProperty -Path $chromeInstall.RegPath).version
+            ForEach ($version in $versions)
+            {
+                write-output "Found Chrome version $version"
+                $chromeSetup = "$($chromeInstall.Directory)\Google\Chrome\Application\$version\Installer\setup.exe"
+                if (Test-Path -Path $chromeSetup)
+                {
+                    write-output "Removing Chrome"
+                    Start-Process $chromeSetup -ArgumentList "--uninstall --multi-install --chrome --system-level --force-uninstall" -Wait
+                } else
+                {
+                    write-output "Chrome uninstaller not found at $chromeSetup"
+                }
+            }
         }
-
-    }
-
-    $chromepath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Google Chrome"
-
-    if ($null -ne $chromepath)
-    {
-
-        $versions = (Get-ItemProperty -path 'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Google Chrome').version
-        ForEach ($version in $versions)
-        {
-            write-output "Found Chrome version $version"
-            $directory = ${env:ProgramFiles}
-            write-output "Removing Chrome"
-            Start-Process "$directory\Google\Chrome\Application\$version\Installer\setup.exe" -argumentlist  "--uninstall --multi-install --chrome --system-level --force-uninstall"
-        }
-
-
     }
 
 
@@ -4226,7 +3844,30 @@ if ($IsOOBEComplete -eq 0)
     ## The XML below will Remove Retail Copies of Office 365 and OneNote, including all languages. Note: Office Apps for Entreprise Editions will remain.
 
     ##Check if they are installed first
+    $retailProductIds = @("O365HomePremRetail", "OneNoteFreeRetail")
+    $installedRetail = @()
 
+    ##Click-to-Run lists installed products in ProductReleaseIds (comma separated)
+    $c2rConfig = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration" -ErrorAction SilentlyContinue
+    if ($c2rConfig.ProductReleaseIds)
+    {
+        $c2rIds = $c2rConfig.ProductReleaseIds -split "," | ForEach-Object { $_.Trim() }
+        $installedRetail += $retailProductIds | Where-Object { $c2rIds -contains $_ }
+    }
+
+    ##Fallback to Programs and Features keys (e.g. "O365HomePremRetail - en-us")
+    $uninstallKeys = Get-ChildItem -Path HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall, HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName
+    foreach ($retailId in $retailProductIds)
+    {
+        if ($uninstallKeys | Where-Object { $_ -like "$retailId*" })
+        {
+            $installedRetail += $retailId
+        }
+    }
+    $installedRetail = @($installedRetail | Select-Object -Unique)
+
+    ##Set to $true if using the Remove All XML below so ODT runs regardless of what is detected
+    $runODT = $installedRetail.Count -gt 0
 
     ## Remove Retail Copies XML Start ##
     $xml = @"
@@ -4244,7 +3885,7 @@ if ($IsOOBEComplete -eq 0)
 
     ## The XML below will Remove All Microsoft C2Rs ( Click-to-Runs), regardless of Product ID and Languages. To remove All Comment out or remove the XML block between Start and End above. Then Uncomment the XML below.
 
-    ## Remove All Office Products XML Start ##
+    ## Remove All Office Products XML Start ## (also set $runODT = $true above)
 
     #$xml = @"
     #<Configuration>
@@ -4257,23 +3898,34 @@ if ($IsOOBEComplete -eq 0)
 
     ## Remove All Office Products XML End
 
-    ##write XML to the debloat folder
-    $xml | Out-File -FilePath "C:\ProgramData\Debloat\o365.xml"
+    if ($runODT)
+    {
+        write-output "Retail Office found: $($installedRetail -join ', '), removing"
 
-    ##Download the Latest ODT URI obtained from Stealthpuppy's Evergreen PS Module
-    $odturl = "https://officecdn.microsoft.com/pr/wsus/setup.exe"
-    $odtdestination = "C:\ProgramData\Debloat\setup.exe"
-    Invoke-WebRequest -Uri $odturl -OutFile $odtdestination -Method Get -UseBasicParsing
+        ##write XML to the debloat folder
+        $xml | Out-File -FilePath "C:\ProgramData\Debloat\o365.xml"
 
-    ##Run it only if Microsoft signed it
-    if (Test-TrustedPublisher -FilePath $odtdestination -Publisher 'O=Microsoft Corporation') {
-        Start-Process -FilePath "C:\ProgramData\Debloat\setup.exe" -ArgumentList "/configure C:\ProgramData\Debloat\o365.xml" -WindowStyle Hidden -Wait
+        ##Download the Latest ODT URI obtained from Stealthpuppy's Evergreen PS Module
+        $odturl = "https://officecdn.microsoft.com/pr/wsus/setup.exe"
+        $odtdestination = "C:\ProgramData\Debloat\setup.exe"
+        Invoke-WebRequest -Uri $odturl -OutFile $odtdestination -Method Get -UseBasicParsing
+
+        ##Run it, only if signed by Microsoft
+        if (Test-FileSignature -Path $odtdestination -Publisher "Microsoft Corporation")
+        {
+            Start-Process -FilePath $odtdestination -ArgumentList "/configure C:\ProgramData\Debloat\o365.xml" -WindowStyle Hidden -Wait
+        } else
+        {
+            write-output "Office Deployment Tool failed verification, skipping Office removal"
+        }
+    } else
+    {
+        write-output "No retail Office found, skipping ODT removal"
     }
 
 } else
 {
-    write-output "Intune detected, skipping removal of apps"
-    write-output "$intunecomplete number of apps detected"
+    write-output "OOBE already complete, skipping removal of apps"
 
 }
 

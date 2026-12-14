@@ -1,6 +1,6 @@
 # Windows 10 / 11 Enterprise Debloat Script
 
-**Current version:** 5.6.5
+**Current version:** 5.6.6
 **Based on:** the De-Bloat script by [Andrew Taylor](https://andrewstaylor.com) ([andrew-s-taylor/public](https://github.com/andrew-s-taylor/public/tree/main/De-Bloat)), licensed GPL-3.0
 **Licence:** GPL-3.0, the same as the original. See [LICENSE](LICENSE).
 
@@ -13,7 +13,7 @@ The script removes:
 - OEM software from HP, Dell, Lenovo, Samsung, Acer and Asus
 - Consumer AppX apps and their provisioned packages
 - McAfee, using the McAfee Consumer Product Removal tool
-- Retail Microsoft 365 / OneNote and Google Chrome (during OOBE only)
+- Retail Microsoft 365 / OneNote, Google Chrome and ExpressVPN (during OOBE only)
 - Copilot, Recall, Cortana, Spotlight, Feeds, and Xbox / gaming components
 - The OneDrive Photos app and the Edge Surf game
 
@@ -41,7 +41,7 @@ The two McAfee removal tools (`mcafeeclean.zip` and `mccleanup.zip`) are too lar
 
 ### Downloads and hash checks
 
-The script downloads only from this repository and from Microsoft's Office CDN; it no longer depends on Andrew Taylor's repository at run time. Each file from this repository is checked against a SHA-256 hash in the `$Downloads` table near the top of `DebloatWindows.ps1`. A file whose hash doesn't match is deleted and that step is skipped. The McAfee and Office tools must also carry a valid McAfee or Microsoft signature before they run.
+The script downloads only from this repository and from Microsoft's Office CDN; it no longer depends on Andrew Taylor's repository at run time. Each file from this repository is checked against a SHA-256 hash in the `$Downloads` table near the top of `DebloatWindows.ps1`. A file whose hash doesn't match is not used and that step is skipped. The McAfee and Office tools must also carry a valid signature from McAfee, LLC or Microsoft Corporation before they run. Since 5.6.6 the hash and signature checks are the upstream script's own `Test-FileHash` and `Test-FileSignature`; this fork only points the downloads at its own copies and adds the `HPConnOpt.iss` check.
 
 | File | Hosted at | SHA-256 |
 | --- | --- | --- |
@@ -239,7 +239,7 @@ Controlled by the `AllowStartMenuReset` parameter (default `"true"`).
 ### Intune and OOBE Awareness
 
 - Uses the Windows `OOBEComplete` API to determine whether the device is still in OOBE
-- Removes Google Chrome and retail Microsoft 365 / OneNote (all languages) only during OOBE, using the Office Deployment Tool. Enterprise editions of Office are kept.
+- Removes Google Chrome (32-bit or 64-bit), ExpressVPN and retail Microsoft 365 / OneNote (all languages) only during OOBE. The Office Deployment Tool runs only if retail Office is actually installed. Enterprise editions of Office are kept.
 - Skips those removals after OOBE, so apps installed by users or Intune are not affected
 - Never removes the Intune Management Extension or Company Portal
 - Accounts for the `defaultuser0` profile so the Start menu logic works correctly during the Enrollment Status Page
